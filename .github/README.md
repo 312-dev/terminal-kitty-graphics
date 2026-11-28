@@ -8,13 +8,16 @@ for inline images in Claude Code. Not affiliated with or endorsed by Microsoft. 
 The work lives on the `kitty-graphics` branch, rebased onto each Windows Terminal Preview release.
 It adds:
 
-- APC `G` commands: direct transmission (`t=d`) of PNG, RGB and RGBA, chunked with `m=1`
+- APC `G` commands: transmission of PNG, RGB and RGBA in the command (`t=d`, chunked with `m=1`)
+  or from a file in the user's temp folder (`t=f`; a WSL path such as `/mnt/c/...` is read as
+  `C:\...`)
 - `a=q` queries, `a=t` / `a=T` / `a=p` placements, `a=d` deletes
 - Unicode placeholders (U+10EEEE, image id in the foreground colour, row and column in diacritics),
   which is how Claude Code draws images, plus direct placement at the cursor
 
-File and shared-memory transmission, compression, animation and relative placement are not
-supported; clients get an error reply and fall back to sending bytes. Images are stored in the same
+New data sent under an image's id repaints the cells already showing it, which is how a client
+plays video. Temporary-file and shared-memory transmission, compression, animation frames and
+relative placement are not supported; clients get an error reply and fall back to sending bytes. Images are stored in the same
 per-row `ImageSlice` that Sixel uses, so text written over them erases them and they scroll and
 reflow with the buffer. Inside ConPTY nothing changes: conhost passes the sequences through to the
 terminal, which answers them.

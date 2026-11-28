@@ -56,6 +56,9 @@ namespace
     constexpr til::CoordType maxImageSide = 10000;
     constexpr size_t maxTotalBytes = 320 * 1024 * 1024;
     constexpr size_t maxEncodedBytes = 64 * 1024 * 1024;
+    // An image's noted cells start over past this many: far more than a
+    // screen holds, so only a client printing one image without end gets here.
+    constexpr size_t maxPlacedCells = 100000;
 
     char32_t readCodePoint(const std::wstring_view text, size_t& i) noexcept
     {
@@ -122,6 +125,111 @@ namespace
         return true;
     }
 
+    // The Windows path of a file a client names for t=f, empty when it has
+    // none. A program inside WSL names a file on a Windows drive by its mount
+    // point (/mnt/c/x is C:\x): a drive is the one place both sides read at
+    // native speed. Only drive paths are taken. A UNC path would make the
+    // terminal sign in to whatever server a printed escape sequence names.
+    std::wstring windowsPath(const std::string_view utf8)
+    {
+        if (utf8.empty() || utf8.size() > 4096 || utf8.find('\0') != std::string_view::npos)
+        {
+            return {};
+        }
+        std::wstring path(utf8.size(), L'\0');
+        const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), gsl::narrow_cast<int>(utf8.size()), path.data(), gsl::narrow_cast<int>(path.size()));
+        if (length <= 0)
+        {
+            return {};
+        }
+        path.resize(length);
+        std::replace(path.begin(), path.end(), L'/', L'\\');
+
+        const auto isLetter = [](const wchar_t ch) { return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z'); };
+        if (path.size() > 7 && path.starts_with(L"\\mnt\\") && isLetter(path[5]) && path[6] == L'\\')
+        {
+            path = std::wstring{ path[5], L':' } + path.substr(6);
+        }
+        if (path.size() < 4 || !isLetter(path[0]) || path[1] != L':' || path[2] != L'\\')
+        {
+            return {};
+        }
+
+        // Resolved, so that C:\Temp\..\x is judged as the C:\x it opens.
+        std::wstring full(MAX_PATH, L'\0');
+        auto needed = GetFullPathNameW(path.c_str(), gsl::narrow_cast<DWORD>(full.size()), full.data(), nullptr);
+        if (needed > full.size())
+        {
+            full.resize(needed);
+            needed = GetFullPathNameW(path.c_str(), gsl::narrow_cast<DWORD>(full.size()), full.data(), nullptr);
+        }
+        if (needed == 0 || needed > full.size())
+        {
+            return {};
+        }
+        full.resize(needed);
+        return full;
+    }
+
+    // True for a file inside the user's temp folder, the only place t=f reads
+    // from: a program that can print to the terminal should not be able to
+    // make it open any file the user can.
+    bool isInTempFolder(const std::wstring_view path)
+    {
+        std::wstring temp(MAX_PATH + 1, L'\0');
+        const auto length = GetTempPathW(gsl::narrow_cast<DWORD>(temp.size()), temp.data());
+        if (length == 0 || length > temp.size())
+        {
+            return false;
+        }
+        temp.resize(length);
+        // GetTempPathW ends its answer with a backslash.
+        return path.size() > temp.size() &&
+               CompareStringOrdinal(path.data(), gsl::narrow_cast<int>(temp.size()), temp.data(), gsl::narrow_cast<int>(temp.size()), TRUE) == CSTR_EQUAL;
+    }
+
+    // Reads the file a t=f transmission names: `size` bytes from `offset`,
+    // or all of it from there when size is 0.
+    bool readFile(const std::string_view name, const int64_t offset, const int64_t size, std::vector<uint8_t>& bytes, std::wstring& error)
+    {
+        const auto path = windowsPath(name);
+        if (path.empty() || !isInTempFolder(path))
+        {
+            error = L"EPERM:only files in the user's temp folder on a Windows drive are read";
+            return false;
+        }
+        const wil::unique_hfile file{ CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr) };
+        LARGE_INTEGER length{};
+        if (!file || GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileSizeEx(file.get(), &length))
+        {
+            error = L"EBADF:could not open the file";
+            return false;
+        }
+        if (offset < 0 || size < 0 || offset > length.QuadPart)
+        {
+            error = L"EINVAL:bad offset or size";
+            return false;
+        }
+        const auto count = size > 0 ? std::min<int64_t>(size, length.QuadPart - offset) : length.QuadPart - offset;
+        if (count > static_cast<int64_t>(maxEncodedBytes))
+        {
+            error = L"EFBIG:image data too large";
+            return false;
+        }
+        LARGE_INTEGER start{};
+        start.QuadPart = offset;
+        bytes.resize(static_cast<size_t>(count));
+        DWORD read = 0;
+        if ((offset != 0 && !SetFilePointerEx(file.get(), start, nullptr, FILE_BEGIN)) ||
+            !ReadFile(file.get(), bytes.data(), gsl::narrow_cast<DWORD>(bytes.size()), &read, nullptr) ||
+            read != bytes.size())
+        {
+            error = L"EIO:could not read the file";
+            return false;
+        }
+        return true;
+    }
+
     // WIC is created per call: images arrive rarely and the factory is cheap.
     // The output thread may not have COM yet, in which case it gets the MTA.
     wil::com_ptr_nothrow<IWICImagingFactory> wicFactory() noexcept
@@ -161,6 +269,7 @@ KittyGraphics::KittyGraphics(AdaptDispatch& dispatcher) noexcept :
 void KittyGraphics::Clear() noexcept
 {
     _images.clear();
+    _placed.clear();
     _pending.reset();
     _open.reset();
     _totalBytes = 0;
@@ -302,6 +411,7 @@ void KittyGraphics::_execute(Transmission& t)
         {
             _totalBytes += bytes;
             _images.insert_or_assign(id, std::move(image));
+            _repaintPlaced(id);
         }
         _respond(t, L"OK");
         return;
@@ -319,6 +429,7 @@ void KittyGraphics::_execute(Transmission& t)
             it->second.columns = static_cast<til::CoordType>(key(L'c', 0));
             it->second.rows = static_cast<til::CoordType>(key(L'r', 0));
             it->second.canvas.clear();
+            _repaintPlaced(id);
         }
         else
         {
@@ -333,6 +444,7 @@ void KittyGraphics::_execute(Transmission& t)
         if (what == L'a' || what == L'A')
         {
             _images.clear();
+            _placed.clear();
             _totalBytes = 0;
         }
         else if ((what == L'i' || what == L'I') && id != 0)
@@ -342,6 +454,7 @@ void KittyGraphics::_execute(Transmission& t)
                 _totalBytes -= it->second.pixels.size() * sizeof(RGBQUAD);
                 _images.erase(it);
             }
+            _placed.erase(id);
         }
         return;
     }
@@ -357,9 +470,10 @@ bool KittyGraphics::_decode(const Transmission& t, Image& image, std::wstring& e
         return it != t.keys.end() ? it->second : fallback;
     };
 
-    if (key(L't', L'd') != L'd')
+    const auto medium = key(L't', L'd');
+    if (medium != L'd' && medium != L'f')
     {
-        error = L"EINVAL:only direct transmission (t=d) is supported";
+        error = L"EINVAL:only direct (t=d) and file (t=f) transmission are supported";
         return false;
     }
     if (t.keys.contains(L'o'))
@@ -373,6 +487,15 @@ bool KittyGraphics::_decode(const Transmission& t, Image& image, std::wstring& e
     {
         error = L"EINVAL:bad base64 data";
         return false;
+    }
+    if (medium == L'f')
+    {
+        // The payload is the file's path; the image data is the file.
+        const std::string name{ reinterpret_cast<const char*>(bytes.data()), bytes.size() };
+        if (!readFile(name, key(L'O', 0), key(L'S', 0), bytes, error))
+        {
+            return false;
+        }
     }
 
     const auto format = key(L'f', 32);
@@ -459,9 +582,36 @@ til::size KittyGraphics::_cellSize() const noexcept
     return { width, CellHeight };
 }
 
+// The font's cell in screen pixels when a boxed image sent at about the
+// box's own pixel size fits it unscaled (at most 5% short of filling it);
+// {} otherwise. A canvas in cells of this size is the image's own pixels,
+// centred: nothing to resample here or in the renderer, which is what a
+// video's frames need (a 1200 px frame took longer to resample than a 60 fps
+// frame lasts) and is the sharpest a picture can be drawn.
+til::size KittyGraphics::_exactCellSize(const Image& image) const noexcept
+{
+    const auto renderer = _dispatcher._renderer;
+    if (!renderer || image.columns <= 0 || image.rows <= 0)
+    {
+        return {};
+    }
+    const auto font = renderer->GetRenderData()->GetFontInfo().GetSize();
+    if (font.width <= 0 || font.height <= 0)
+    {
+        return {};
+    }
+    const auto boxWidth = static_cast<int64_t>(image.columns) * font.width;
+    const auto boxHeight = static_cast<int64_t>(image.rows) * font.height;
+    const auto fits = image.width <= boxWidth && image.height <= boxHeight;
+    const auto fills = image.width * 100LL >= boxWidth * 95 || image.height * 100LL >= boxHeight * 95;
+    return fits && fills ? font : til::size{};
+}
+
 const std::vector<RGBQUAD>& KittyGraphics::_canvas(Image& image)
 {
-    const auto cell = _cellSize();
+    const auto exact = _exactCellSize(image);
+    const auto isExact = exact.width > 0;
+    const auto cell = isExact ? exact : _cellSize();
     // Without a box, the image covers as many cells as its pixels need.
     const auto columns = image.columns > 0 ? image.columns : (image.width + cell.width - 1) / cell.width;
     const auto rows = image.rows > 0 ? image.rows : (image.height + cell.height - 1) / cell.height;
@@ -482,6 +632,19 @@ const std::vector<RGBQUAD>& KittyGraphics::_canvas(Image& image)
     const auto fitHeight = std::max(1, static_cast<til::CoordType>(image.height * scale));
     const auto offsetX = (canvasWidth - fitWidth) / 2;
     const auto offsetY = (canvasHeight - fitHeight) / 2;
+
+    if (isExact)
+    {
+        const auto left = (canvasWidth - image.width) / 2;
+        const auto top = (canvasHeight - image.height) / 2;
+        for (til::CoordType y = 0; y < image.height; ++y)
+        {
+            const auto src = image.pixels.begin() + static_cast<ptrdiff_t>(y) * image.width;
+            const auto dst = image.canvas.begin() + static_cast<ptrdiff_t>(y + top) * canvasWidth + left;
+            std::copy_n(src, image.width, dst);
+        }
+        return image.canvas;
+    }
 
     std::vector<RGBQUAD> fitted;
     const auto factory = wicFactory();
@@ -610,7 +773,14 @@ til::CoordType KittyGraphics::_diacriticIndex(const char32_t ch) noexcept
 
 uint32_t KittyGraphics::_currentImageId() const noexcept
 {
-    const auto foreground = _dispatcher._pages.ActivePage().Attributes().GetForeground();
+    return _imageIdOf(_dispatcher._pages.ActivePage().Attributes());
+}
+
+// The image id a placeholder's foreground colour gives, without the high
+// byte its third diacritic adds.
+uint32_t KittyGraphics::_imageIdOf(const TextAttribute& attributes) noexcept
+{
+    const auto foreground = attributes.GetForeground();
     if (foreground.IsRgb())
     {
         return (uint32_t{ foreground.GetR() } << 16) | (uint32_t{ foreground.GetG() } << 8) | foreground.GetB();
@@ -668,6 +838,69 @@ void KittyGraphics::_paintPlaced(Page& page, const til::point at, const Cell& ce
     {
         _paintCell(page, at, it->second, cell.row, cell.column);
         page.Buffer().TriggerRedraw(Microsoft::Console::Types::Viewport::FromExclusive({ at.x, at.y, at.x + 1, at.y + 1 }));
+    }
+    // Noted even without the image: its data may arrive after its cells.
+    if (at.x >= 0 && at.y >= 0 && cell.imageId != 0)
+    {
+        auto& buffer = page.Buffer();
+        auto& placed = _placed[cell.imageId];
+        const auto totalRows = buffer.TotalRowCount();
+        if (placed.buffer != &buffer || placed.totalRows != totalRows || placed.cells.size() > maxPlacedCells)
+        {
+            placed = Placed{ &buffer, totalRows, {} };
+        }
+        const auto storageRow = (at.y + buffer.GetFirstRowIndex()) % totalRows;
+        placed.cells.insert_or_assign((uint64_t{ gsl::narrow_cast<uint32_t>(storageRow) } << 32) | gsl::narrow_cast<uint32_t>(at.x), std::pair{ cell.row, cell.column });
+    }
+}
+
+// Paints an image's cells again where its placeholders still stand, after
+// new data arrived under its id. A client playing a video sends each frame
+// as a new image with the same id and does not print the placeholders
+// again: without this the first frame would stay on screen.
+void KittyGraphics::_repaintPlaced(const uint32_t id)
+{
+    const auto found = _placed.find(id);
+    const auto image = _images.find(id);
+    if (found == _placed.end() || image == _images.end())
+    {
+        return;
+    }
+    auto page = _dispatcher._pages.ActivePage();
+    auto& buffer = page.Buffer();
+    auto& placed = found->second;
+    const auto totalRows = buffer.TotalRowCount();
+    if (placed.buffer != &buffer || placed.totalRows != totalRows)
+    {
+        // Another screen buffer, or one resized since: the cells are gone or moved.
+        _placed.erase(found);
+        return;
+    }
+
+    const auto firstRow = buffer.GetFirstRowIndex();
+    auto top = totalRows;
+    auto bottom = -1;
+    for (auto it = placed.cells.begin(); it != placed.cells.end();)
+    {
+        const auto x = gsl::narrow_cast<til::CoordType>(it->first & 0xFFFFFFFF);
+        const auto y = (gsl::narrow_cast<til::CoordType>(it->first >> 32) - firstRow + totalRows) % totalRows;
+        // A cell is still this image's while it holds the placeholder's
+        // space in the image's colour; text written over it, an erase or a
+        // row gone round the scrollback all change one or the other.
+        const auto& row = buffer.GetRowByOffset(y);
+        if (x >= row.GetReadableColumnCount() || row.GlyphAt(x) != L" " || _imageIdOf(row.GetAttrByColumn(x)) != (id & 0xFFFFFF))
+        {
+            it = placed.cells.erase(it);
+            continue;
+        }
+        _paintCell(page, { x, y }, image->second, it->second.first, it->second.second);
+        top = std::min(top, y);
+        bottom = std::max(bottom, y);
+        ++it;
+    }
+    if (bottom >= 0)
+    {
+        buffer.TriggerRedraw(Microsoft::Console::Types::Viewport::FromExclusive({ 0, top, buffer.GetSize().Width(), bottom + 1 }));
     }
 }
 

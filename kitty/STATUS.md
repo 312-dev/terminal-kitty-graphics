@@ -11,8 +11,8 @@ Never PR upstream (AGENTS.md bans AI-authored contributions).
 
 - APC `ESC _ G <keys> ; <base64> ESC \`, chunked with `m=1`.
 - `a=q` probe (answer `OK`), `a=t`/`a=T`/`a=p` with `U=1` (virtual placement), `a=d` delete.
-- `f=100` PNG (WIC decode), `f=32`/`f=24` raw. `t=d` only; `t=f/t/s` answered with an error so
-  clients fall back to bytes. `o=z` unsupported (error).
+- `f=100` PNG (WIC decode), `f=32`/`f=24` raw. `t=d` (data in the command) and `t=f` (a file, see
+  "Files" below); `t=t/s` answered with an error so clients fall back. `o=z` unsupported (error).
 - Unicode placeholders: U+10EEEE, image id in the foreground colour (24-bit or 256), row and
   column in diacritics (kitty's rowcolumn-diacritics table), inherited from the left cell when
   omitted.
@@ -31,6 +31,19 @@ Never PR upstream (AGENTS.md bans AI-authored contributions).
   ConPTY cuts output anywhere, so a placeholder's marks can start the next `PrintString`; a
   placeholder ending its text short of three marks stays open, and leading marks of the next text
   (cursor unmoved) are read into it and the cell repainted. Without this they drew as coloured specks.
+
+- Files (`t=f`): the payload is a path. A program in WSL names a file on a Windows drive by its
+  mount point, so `/mnt/c/x` is read as `C:\x`; a Linux-only path has no Windows path and is
+  refused, as is anything that is not a drive path (a UNC path would make the terminal sign in to a
+  server a printed escape sequence names). Only files under the user's temp folder (`GetTempPathW`)
+  are read, so printing to the terminal cannot make it open any file the user can.
+- Video: a client plays a clip by sending each frame as a new image under the same id, and prints
+  the placeholders once. `_placed` notes where each image's cells were painted (by the row's index
+  in the buffer's storage, which survives scrolling), and a transmission under a known id repaints
+  those cells if they still hold the placeholder's space in the image's colour.
+- A boxed image sent at about the box's pixel size (it fits, and fills it to within 5%) is copied
+  into a canvas of real font cells, unscaled. Otherwise it is resampled into the 40 px virtual
+  cells. Resampling a 1200 px frame took longer than a 60 fps frame lasts.
 
 ## State
 

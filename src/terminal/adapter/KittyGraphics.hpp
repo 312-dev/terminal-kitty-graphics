@@ -8,13 +8,18 @@ Module Name:
 Abstract:
 - A subset of the kitty graphics protocol: enough for a client to transmit
   an image, query support, and show it with Unicode placeholders (U+10EEEE)
-  or a direct placement at the cursor. Animation, relative placement, file
-  and shared-memory transmission and compression are not supported.
+  or a direct placement at the cursor. Image data comes in the command
+  itself (t=d) or from a file in the user's temp folder (t=f). Animation,
+  relative placement, temporary-file and shared-memory transmission and
+  compression are not supported.
 --*/
 
 #pragma once
 
 #include "til.h"
+
+class TextAttribute;
+class TextBuffer;
 
 namespace Microsoft::Console::VirtualTerminal
 {
@@ -77,6 +82,18 @@ namespace Microsoft::Console::VirtualTerminal
             til::CoordType column = -1;
         };
 
+        // Where an image's placeholder cells were last painted (see
+        // _repaintPlaced). A cell is keyed by its row's index in the
+        // buffer's storage and its column: that index stays the row's own
+        // while the screen scrolls, where its offset from the top changes.
+        struct Placed
+        {
+            const TextBuffer* buffer = nullptr;
+            til::CoordType totalRows = 0;
+            // (storage row << 32 | column) -> the image's row and column there.
+            std::unordered_map<uint64_t, std::pair<til::CoordType, til::CoordType>> cells;
+        };
+
         using Marks = std::array<til::CoordType, 3>;
 
         // A placeholder that ended its text with fewer than three marks.
@@ -99,6 +116,7 @@ namespace Microsoft::Console::VirtualTerminal
         bool _decode(const Transmission& t, Image& image, std::wstring& error);
         void _placeDirect(uint32_t id, Image& image, const Transmission& t);
         til::size _cellSize() const noexcept;
+        til::size _exactCellSize(const Image& image) const noexcept;
         const std::vector<RGBQUAD>& _canvas(Image& image);
         void _paintCell(Page& page, til::point at, Image& image, til::CoordType row, til::CoordType column);
         void _respond(const Transmission& t, std::wstring_view message);
@@ -107,9 +125,12 @@ namespace Microsoft::Console::VirtualTerminal
         static Cell _cellFor(uint32_t baseId, const Marks& marks, const Cell& previous, bool adjacent) noexcept;
         void _paintPlaced(Page& page, til::point at, const Cell& cell);
         uint32_t _currentImageId() const noexcept;
+        static uint32_t _imageIdOf(const TextAttribute& attributes) noexcept;
+        void _repaintPlaced(uint32_t id);
 
         AdaptDispatch& _dispatcher;
         std::unordered_map<uint32_t, Image> _images;
+        std::unordered_map<uint32_t, Placed> _placed;
         std::optional<Transmission> _pending;
         Cell _lastCell;
         til::point _lastCellAt{ -1, -1 };
