@@ -26,9 +26,13 @@ try {
     "registered: $((Get-AppxPackage WindowsTerminalDev).Version) @ $((Get-AppxPackage WindowsTerminalDev).InstallLocation)"
 
     # One window, a tab per session. wt splits on every ';', so the attach
-    # command has none.
+    # command has none. claude-attach (from the dotfiles repo, named by path:
+    # a login shell that is not interactive has no ~/.local/bin on PATH) is dtach -a plus
+    # a repair: it points the session's $WSL_INTEROP at the new tab, without
+    # which a session that outlived its tab starts Windows programs in
+    # session 0, where no window shows.
     $tabs = foreach ($s in $Sessions) {
-        "new-tab -p ""Ubuntu 24.04"" wsl.exe -d Ubuntu-24.04 -- bash -lc ""dtach -a /run/user/1000/claude-sessions/$s -E -z -r winch || true && exec bash -l"""
+        "new-tab -p ""Ubuntu 24.04"" wsl.exe -d Ubuntu-24.04 -- bash -lc ""~/.local/bin/claude-attach $s || true && exec bash -l"""
     }
     if (-not $tabs) { $tabs = @('new-tab -p "Ubuntu 24.04"') }
     $arguments = '-w new ' + ($tabs -join ' ; ')

@@ -59,7 +59,11 @@ Never PR upstream (AGENTS.md bans AI-authored contributions).
   0.4 s then drag selects. Tested on the touch screen 2026-10-31. Speed: one wheel notch per row of
   finger travel (`TermControl.cpp`).
 - [x] kitty/restart.ps1: closes Terminal Dev, installs the pending build, reopens given dtach
-  sessions as tabs. Start it detached; run inline it dies with the window it closes.
+  sessions as tabs. Start it detached; run inline it dies with the window it closes. Each tab
+  runs `claude-attach <session>` from the dotfiles repo, which also repoints the session's
+  `$WSL_INTEROP` at the new tab. Start restart.ps1 from a shell whose own `$WSL_INTEROP` is alive
+  (or through WMI or a scheduled task): from a dead one it runs in session 0 and `wtd.exe` fails
+  with "Access is denied".
 
 ## Building and updating
 
